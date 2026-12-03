@@ -4,6 +4,16 @@ Notable changes to agris-sniffer. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Gathering pickups are reported as loot** (lumbering, sap, mining, foraging; minigame multipliers included). Gathering never sends the combat `85 fa 57 45` marker. The server reports each gather in its own message, which `sniffer-core/src/gather.rs` parses by its header: `len u16`, `00`, `d6 0b 01 00 fc ff ff`, a record count `n`, then `n` records 224 bytes apart starting at byte 16, each opening with `item_id u32, qty u64`. The length is always `14 + 224n`, which rejects lookalikes. Each record becomes a normal `loot` event, so the protocol is unchanged. Ids missing from `--items` arrive named `Unknown (<id>)`, so new gatherables show up instead of being dropped.
+  - The TCP reassembler reads each whole message exactly once, even when it's split across segments or retransmitted (`stream.rs` `scan_gathers`). It keeps the message's bytes until the tail arrives.
+  - Verified against captures: Fir Sap 25 and 200 (without and with the minigame), and a chopping/foraging session (Maple Timber 8 + 160, Ash Timber 35, Log 128, Apple 2). The tests use the real 686-byte Fir Sap message (`testdata_gather_fir_sap.hex`; no names or ids).
+  - **Adapts to layout changes** (`GatherTracker`): the message is found by its framing and the `d6 0b` type alone. If records stop lining up, the count position, first record and record size are re-learned from known items in the message, and adopted after 2 messages agree.
+  - Combat drops don't send gather messages: in a combat capture (31 pickups, 50 items) the replay counts every drop once, all from the combat marker.
+  - `examples/replay_probe.rs` replays a `--probe` capture through the parsers offline.
+
 ## [0.2.1] - 2026-11-19
 
 ### Fixed

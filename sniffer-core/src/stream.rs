@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use crate::gather::{GATHER_TYPE, Gather, GatherTracker, TYPE_AT};
 use crate::parser::{LootHit, PREFIX};
 use crate::tracker::{LootOffsetTracker, WINDOW};
 
@@ -49,6 +50,8 @@ struct Flow {
     buf: Vec<u8>,
     /// Prefix positions before this index have been resolved.
     scan_from: usize,
+    /// Gather messages (`gather.rs`) whose signature is before this index have been read.
+    gather_from: usize,
     /// Out-of-order segments: (seq, payload, arrival ms).
     pending: Vec<(u32, Vec<u8>, u64)>,
     pending_bytes: usize,
@@ -97,7 +100,7 @@ impl Flow {
     }
 
     /// Resolve prefixes that have enough trailing bytes (or all, if `flush`).
-    fn scan(&mut self, tracker: &mut LootOffsetTracker, flush: bool, out: &mut Vec<LootHit>) {
+    fn scan(&mut self, tracker: &mut LootOffsetTracker, gather: &mut GatherTracker, flush: bool, out: &mut Vec<LootHit>) {
         let len = self.buf.len();
         let mut pos = self.scan_from;
         while pos + PREFIX.len() <= len {
@@ -120,24 +123,56 @@ impl Flow {
         // Never jump past the last 3 bytes: they may be the start of a prefix
         // whose remainder arrives in the next segment.
         self.scan_from = pos.min(len).max(self.scan_from);
+        self.scan_gathers(tracker, gather, flush, out);
         if flush {
             self.flushed = true;
         }
-        // Trim history we no longer need.
-        let drop = self.scan_from.saturating_sub(KEEP_BEHIND);
+        // Trim history we no longer need (a gather message may still be waiting for its tail).
+        let drop = self.scan_from.min(self.gather_from).saturating_sub(KEEP_BEHIND);
         if drop > 0 {
             self.buf.drain(..drop);
             self.base += drop as u64;
             self.scan_from -= drop;
+            self.gather_from -= drop;
         }
     }
 
+    /// Read whole gather messages (gathering pick-ups), each exactly once.
+    fn scan_gathers(&mut self, tracker: &LootOffsetTracker, gather: &mut GatherTracker, flush: bool, out: &mut Vec<LootHit>) {
+        let len = self.buf.len();
+        let mut pos = self.gather_from;
+        while pos + GATHER_TYPE.len() <= len {
+            let Some(rel) = self.buf[pos..].windows(GATHER_TYPE.len()).position(|w| w == GATHER_TYPE) else {
+                pos = len + 1 - GATHER_TYPE.len(); // keep a possible partial type
+                break;
+            };
+            let sig = pos + rel;
+            let Some(header) = sig.checked_sub(TYPE_AT) else {
+                pos = sig + 1; // its header was trimmed or lost in a gap
+                continue;
+            };
+            match gather.parse(&self.buf[header..], tracker) {
+                Gather::NeedMore if !flush => {
+                    pos = sig; // wait for the rest of the message
+                    break;
+                }
+                Gather::NeedMore | Gather::Invalid => pos = sig + 1,
+                Gather::Hits(hits, msg_len) => {
+                    out.extend(hits);
+                    pos = header + msg_len;
+                }
+            }
+        }
+        self.gather_from = pos.min(len).max(self.gather_from);
+    }
+
     /// A segment never arrived: resolve what we have, then jump past the gap.
-    fn skip_gap(&mut self, tracker: &mut LootOffsetTracker, out: &mut Vec<LootHit>) {
-        self.scan(tracker, true, out);
+    fn skip_gap(&mut self, tracker: &mut LootOffsetTracker, gather: &mut GatherTracker, out: &mut Vec<LootHit>) {
+        self.scan(tracker, gather, true, out);
         self.base += self.buf.len() as u64;
         self.buf.clear();
         self.scan_from = 0;
+        self.gather_from = 0;
         let Some(next) = self.next_seq else { return };
         if let Some((seq, _, _)) = self.pending.iter().min_by_key(|(s, _, _)| seq_diff(*s, next)) {
             self.next_seq = Some(*seq);
@@ -148,6 +183,8 @@ impl Flow {
 
 pub struct TcpReassembler {
     flows: HashMap<FlowKey, Flow>,
+    /// Layout of gathering results, learned across all flows (`gather.rs`).
+    pub gather: GatherTracker,
     /// Segments whose missing predecessor never arrived (diagnostics).
     pub gaps_skipped: u64,
 }
@@ -160,7 +197,7 @@ impl Default for TcpReassembler {
 
 impl TcpReassembler {
     pub fn new() -> Self {
-        Self { flows: HashMap::new(), gaps_skipped: 0 }
+        Self { flows: HashMap::new(), gather: GatherTracker::default(), gaps_skipped: 0 }
     }
 
     /// Feed one TCP segment. `fin_or_rst` ends the flow (after resolving it).
@@ -195,13 +232,13 @@ impl TcpReassembler {
             || oldest_pending.is_some_and(|t| now_ms.saturating_sub(t) > GAP_TIMEOUT_MS)
         {
             self.gaps_skipped += 1;
-            flow.skip_gap(tracker, &mut out);
+            flow.skip_gap(tracker, &mut self.gather, &mut out);
         }
 
-        flow.scan(tracker, false, &mut out);
+        flow.scan(tracker, &mut self.gather, false, &mut out);
         if fin_or_rst {
-            flow.skip_gap(tracker, &mut out);
-            flow.scan(tracker, true, &mut out);
+            flow.skip_gap(tracker, &mut self.gather, &mut out);
+            flow.scan(tracker, &mut self.gather, true, &mut out);
             self.flows.remove(&key);
         }
         out
@@ -215,10 +252,10 @@ impl TcpReassembler {
             let idle = now_ms.saturating_sub(flow.last_seen_ms);
             if flow.pending.iter().any(|(_, _, t)| now_ms.saturating_sub(*t) > GAP_TIMEOUT_MS) {
                 self.gaps_skipped += 1;
-                flow.skip_gap(tracker, &mut out);
+                flow.skip_gap(tracker, &mut self.gather, &mut out);
             }
             if idle >= IDLE_FLUSH_MS && !flow.flushed {
-                flow.scan(tracker, true, &mut out);
+                flow.scan(tracker, &mut self.gather, true, &mut out);
             }
         }
         self.flows.retain(|_, f| now_ms.saturating_sub(f.last_seen_ms) < FLOW_EXPIRY_MS);
@@ -229,11 +266,11 @@ impl TcpReassembler {
     pub fn flush_all(&mut self, tracker: &mut LootOffsetTracker) -> Vec<LootHit> {
         let mut out = Vec::new();
         for flow in self.flows.values_mut() {
-            flow.skip_gap(tracker, &mut out);
+            flow.skip_gap(tracker, &mut self.gather, &mut out);
             while !flow.pending.is_empty() {
-                flow.skip_gap(tracker, &mut out);
+                flow.skip_gap(tracker, &mut self.gather, &mut out);
             }
-            flow.scan(tracker, true, &mut out);
+            flow.scan(tracker, &mut self.gather, true, &mut out);
         }
         self.flows.clear();
         out
@@ -466,4 +503,63 @@ mod tests {
         assert!(flow.pending.len() <= MAX_PENDING_SEGMENTS);
         assert!(r.gaps_skipped > 0);
     }
+
+    // Gathering results (gather.rs): whole messages in the TCP stream.
+    const FIR_SAP: u32 = 5009;
+
+    fn fir_sap_message() -> Vec<u8> {
+        let hex = include_str!("testdata_gather_fir_sap.hex").trim();
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Everything the real message holds, listed or not: Fir Sap, Fairy Powder and 821371.
+    fn every_record() -> Vec<LootHit> {
+        vec![LootHit { item_id: FIR_SAP, qty: 200 }, LootHit { item_id: 5651, qty: 20 }, LootHit { item_id: 821371, qty: 80 }]
+    }
+
+    fn feed_gather(segments: &[(u32, &[u8])]) -> Vec<LootHit> {
+        let mut t = LootOffsetTracker::new([ITEM, FIR_SAP].into_iter().collect());
+        let mut r = TcpReassembler::new();
+        let mut hits = Vec::new();
+        for (i, (seq, data)) in segments.iter().enumerate() {
+            hits.extend(r.push(&mut t, key(), *seq, data, false, i as u64));
+        }
+        hits.extend(r.flush_all(&mut t));
+        hits
+    }
+
+    #[test]
+    fn gather_message_split_anywhere_counts_once() {
+        let mut data = vec![0x11u8; 25];
+        data.extend(fir_sap_message());
+        data.extend([0x22u8; 9]);
+        for cut in 1..data.len() {
+            let hits = feed_gather(&[(1000, &data[..cut]), (1000 + cut as u32, &data[cut..])]);
+            assert_eq!(hits, every_record(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn gather_and_combat_loot_in_one_stream() {
+        let mut data = stream(3); // combat loot 1 + 2 + 3
+        data.extend(fir_sap_message());
+        data.extend(stream(2)); // 1 + 2
+        let hits = feed_gather(&[(1, &data)]);
+        assert_eq!(hits.iter().filter(|h| h.item_id == ITEM).map(|h| h.qty).sum::<u32>(), 9);
+        assert_eq!(hits.iter().filter(|h| h.item_id == FIR_SAP).map(|h| h.qty).collect::<Vec<_>>(), vec![200]);
+    }
+
+    #[test]
+    fn retransmitted_gather_counts_once() {
+        let m = fir_sap_message();
+        let hits = feed_gather(&[(1, &m[..300]), (1, &m), (1 + 300, &m[300..])]);
+        assert_eq!(hits, every_record());
+    }
+
+    #[test]
+    fn a_cut_off_gather_message_is_dropped() {
+        let m = fir_sap_message();
+        assert!(feed_gather(&[(1, &m[..400])]).is_empty());
+    }
 }
+

@@ -40,6 +40,11 @@ impl LootOffsetTracker {
         self.known_item_ids.contains(&item_id) && qty > 0 && qty <= self.max_qty
     }
 
+    /// A pick-up worth reporting: a listed item and a plausible quantity (gather results).
+    pub fn is_known(&self, item_id: u32, qty: u32) -> bool {
+        self.valid(item_id, qty)
+    }
+
     fn read_pair(data: &[u8], off: usize) -> Option<(u32, u32)> {
         Some((read_u32_le(data, off)?, read_u32_le(data, off + 4)?))
     }
